@@ -1,0 +1,1052 @@
+<!DOCTYPE html>
+<html lang="en">
+	<head>
+		<title>three.js physics - rapier3d vehicle controller</title>
+		<meta charset="utf-8">
+		<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+		<link type="text/css" rel="stylesheet" href="main.css">
+		<style>
+			body {
+				color: #333;
+			}
+		</style>
+
+		<style>
+			.mono {
+				font-family: "Courier New", monospace;
+				display: inline-block;
+				min-width: 60px; /* 数字の揺れ防止 */
+				text-align: right;
+			}  /* 追加したもの */
+		</style>
+
+	</head>
+	<body>
+
+		<div id="info">
+			<a href="https://threejs.org" target="_blank" rel="noopener">three.js</a> physics - <a href="https://github.com/dimforge/rapier.js" target="_blank">rapier</a> vehicle controller
+			<p>WASD or Arrow keys to move</p>
+			<p>Space to brake</p>
+   			<p>R to reset</p>
+		</div>
+
+
+		<div id="debug" style="position: absolute; top: 10px; right: 10px; background: #fff; padding: 10px; font-size: 14px; border-radius: 6px;">
+			Loading data...
+		</div>
+
+		
+
+		<script type="importmap">
+			{
+				"imports": {
+				  "three": "https://cdn.jsdelivr.net/npm/three@v0.177.0/build/three.module.js",
+				  "three/addons/": "https://cdn.jsdelivr.net/npm/three@v0.177.0/examples/jsm/"
+				}
+			}
+		</script>
+
+		<script type="module">
+
+			import { PointerLockControls } from 'three/addons/controls/PointerLockControls.js';//追加したもの
+
+			import * as THREE from 'three';
+			import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+			import { RapierPhysics } from 'three/addons/physics/RapierPhysics.js';
+			import { RapierHelper } from 'three/addons/helpers/RapierHelper.js';
+			import Stats from 'three/addons/libs/stats.module.js';
+
+			let prevHeight = null;
+			let heightDelta = 0;
+
+			let camera, scene, renderer, stats;
+
+			const startX = -1.5;
+			const startY = 2.5;
+			const startZ = -5;
+
+			let pointerControls;//追加したもの
+			let isFirstPerson = false;  // 一人称視点かどうかのフラグ　追加したもの
+			const driverCameraOffset = new THREE.Vector3(0.5, 0.5, -1.2); // 車体中心から運転席っぽい位置　追加したもの letからconstに変更
+
+			let physics, physicsHelper, controls;
+			let car, chassis, wheels, movement, vehicleController;
+
+
+			// ---------------- Sim Sensor Module (paste here) ----------------追加したもの
+			const AGG_MS_SIM = 100; // 0.1s 集計（スマホ版と合わせる）
+			let sim_rawLog = [];    // 生データ全部
+			let sim_aggBuffer = []; // バケットにためる
+			let sim_lastBucketTime = 0;
+			let sim_aggTimer = null;
+			let sim_recording = false;
+			let sim_startTime = 0;
+			let sim_prevVel = null; // THREE.Vector3 のコピー（前回サンプル時の速度）
+			const RAD2DEG = 180 / Math.PI;
+
+			// UI: debug element を使って右上パネルに切り替える
+			const simDebugEl = document.getElementById('debug');
+			if (simDebugEl) {
+			simDebugEl.innerHTML = `
+			<div id="simPanel" style="min-width:240px">
+				<div><b>Simulation Sensor</b></div>
+
+				<div id="simTime">time: 0.0 s</div>
+
+				<div>
+					accX: <span id="accX" class="mono">0.00</span>,
+					accY: <span id="accY" class="mono">0.00</span>,
+					accZ: <span id="accZ" class="mono">0.00</span> (m/s²)
+				</div>
+
+				<div>
+					rotA: <span id="rotA" class="mono">0.00</span>,
+					rotB: <span id="rotB" class="mono">0.00</span>,
+					rotC: <span id="rotC" class="mono">0.00</span> (deg/s)
+				</div>
+
+				<div>
+					speed: <span id="speedVal" class="mono">0.00</span> km/h
+				</div>
+
+				<div style="margin-top:6px">
+					<button id="simStartBtn">計測開始</button>
+					<button id="simStopBtn" disabled>停止</button>
+					<button id="simSaveBtn" disabled>CSV 保存</button>
+				</div>
+
+				<div id="simStatus" style="font-size:12px;color:#666;margin-top:6px">idle</div>
+			</div>
+		`;//追加したもの
+
+			// hook buttons
+			document.getElementById('simStartBtn').onclick = () => startSimRecording();
+			document.getElementById('simStopBtn').onclick  = () => stopSimRecording();
+			document.getElementById('simSaveBtn').onclick  = () => saveSimCSV();
+			}
+
+			// helper: deep copy velocity to store previous (THREE.Vector3)
+			function copyVel(vec) {
+			return new THREE.Vector3(vec.x, vec.y, vec.z);
+			}
+
+			// call this every frame from animate() — we'll set up an internal timer so sampling is at AGG_MS_SIM
+			function sampleSimSensor() {
+			if (!sim_recording) return;
+
+			const now = performance.now();
+			const bucketKey = Math.floor(now / AGG_MS_SIM) * AGG_MS_SIM;
+			if (sim_lastBucketTime === 0) {
+				sim_lastBucketTime = bucketKey;
+				sim_prevVel = null; // fresh start
+			}
+
+			// get chassis velocity and angular velocity
+			if (!chassis) return;
+
+			// linvel() returns an object like {x,y,z} in m/s
+			const linVel = chassis.linvel ? chassis.linvel() : { x:0,y:0,z:0 };
+			// angvel() returns angular velocity; Rapier gives rad/s — convert to deg/s
+			const angVel = chassis.angvel ? chassis.angvel() : { x:0,y:0,z:0 };
+
+			// build numeric THREE.Vector3 for current velocity
+			const curVel = new THREE.Vector3(linVel.x, linVel.y, linVel.z);
+
+			// dt in seconds compared to previous velocity sample (use bucket interval)
+			// If prevVel is null, set accelerations to 0
+			let acc = { x:0, y:0, z:0 };
+			if (sim_prevVel) {
+				const dt = Math.max((now - sim_lastBucketTime) / 1000, AGG_MS_SIM / 1000); // seconds
+				acc.x = (curVel.x - sim_prevVel.x) / dt;
+				acc.y = (curVel.y - sim_prevVel.y) / dt;
+				acc.z = (curVel.z - sim_prevVel.z) / dt;
+			} else {
+				// first sample: estimate using small dt (avoid huge spikes)
+				acc.x = 0; acc.y = 0; acc.z = 0;
+			}
+
+			// rot: convert rad/s -> deg/s
+			const rotA = (angVel.x || 0) * RAD2DEG; // A: pitch-ish
+			const rotB = (angVel.y || 0) * RAD2DEG;
+			const rotC = (angVel.z || 0) * RAD2DEG;
+
+			// speed in km/h
+			const speed = curVel.length() * 3.6;
+
+			// timestamp ms since recording start
+			const elapsedSec = ((now - sim_startTime) / 1000);
+
+			// raw entry (high precision)
+			const entry = {
+				t: Math.round(now),
+				time_s: parseFloat(elapsedSec.toFixed(3)),
+				accX: acc.x, accY: acc.y, accZ: acc.z,
+				rotA: rotA, rotB: rotB, rotC: rotC,
+				speed_kmh: speed
+			};
+
+			sim_rawLog.push(entry);
+			sim_aggBuffer.push(entry);
+
+			// bucket change: flush and average
+			if (bucketKey !== sim_lastBucketTime) {
+				flushSimBucket();
+				sim_lastBucketTime = bucketKey;
+				sim_prevVel = copyVel(curVel); // update for next acceleration calc
+			}
+
+			// update UI (show latest raw values but rounded like smartphone)
+			const round2 = v => Math.round(v * 100) / 100;
+			if (document.getElementById('simTime')) document.getElementById('simTime').innerText = `time: ${entry.time_s.toFixed(1)} s`;
+
+			
+			document.getElementById("accX").innerText = round2(entry.accX);//追加したもの
+			document.getElementById("accY").innerText = round2(entry.accY);
+			document.getElementById("accZ").innerText = round2(entry.accZ);
+
+			document.getElementById("rotA").innerText = round2(entry.rotA);
+			document.getElementById("rotB").innerText = round2(entry.rotB);
+			document.getElementById("rotC").innerText = round2(entry.rotC);
+
+			document.getElementById("speedVal").innerText = round2(entry.speed_kmh);//追加したもの
+
+
+			if (document.getElementById('simStatus')) document.getElementById('simStatus').innerText = `recording...`;
+			}
+
+			// average the entries in sim_aggBuffer and optionally keep a small display history (we don't draw graphs now)
+			function flushSimBucket(force = false) {
+			if (sim_aggBuffer.length === 0) {
+				if (force) {
+				// nothing to flush
+				}
+				return;
+			}
+			const n = sim_aggBuffer.length;
+			const sum = sim_aggBuffer.reduce((s, d) => {
+				s.accX += d.accX; s.accY += d.accY; s.accZ += d.accZ;
+				s.rotA += d.rotA; s.rotB += d.rotB; s.rotC += d.rotC;
+				s.speed += d.speed_kmh;
+				s.time_s += d.time_s;
+				return s;
+			}, {accX:0,accY:0,accZ:0,rotA:0,rotB:0,rotC:0,speed:0,time_s:0});
+
+			const avg = {
+				time_s: sum.time_s / n,
+				accX: sum.accX / n,
+				accY: sum.accY / n,
+				accZ: sum.accZ / n,
+				rotA: sum.rotA / n,
+				rotB: sum.rotB / n,
+				rotC: sum.rotC / n,
+				speed_kmh: sum.speed / n
+			};
+
+			// You can push averaged points to a separate array for later graphing if needed.
+			// clear buffer
+			sim_aggBuffer = [];
+			}
+
+			// start/stop/save functions
+			function startSimRecording() {
+			if (sim_recording) return;
+			sim_recording = true;
+			sim_rawLog = [];
+			sim_aggBuffer = [];
+			sim_lastBucketTime = 0;
+			sim_startTime = performance.now();
+			sim_prevVel = null;
+			// safety timer to ensure bucket flushing even if animate's timing odd
+			if (!sim_aggTimer) sim_aggTimer = setInterval(() => {
+				// call a safe flush if time progressed
+				const nowKey = Math.floor(performance.now() / AGG_MS_SIM) * AGG_MS_SIM;
+				if (nowKey !== sim_lastBucketTime) {
+				flushSimBucket();
+				sim_lastBucketTime = nowKey;
+				}
+			}, AGG_MS_SIM + 10);
+
+			// enable stop/save button
+			const stopBtn = document.getElementById('simStopBtn');
+			const saveBtn = document.getElementById('simSaveBtn');
+			const startBtn = document.getElementById('simStartBtn');
+			if (stopBtn) stopBtn.disabled = false;
+			if (saveBtn) saveBtn.disabled = true;
+			if (startBtn) startBtn.disabled = true;
+			}
+
+			function stopSimRecording() {
+			if (!sim_recording) return;
+			sim_recording = false;
+			// final flush
+			flushSimBucket(true);
+			if (sim_aggTimer) { clearInterval(sim_aggTimer); sim_aggTimer = null; }
+			// update UI buttons
+			const stopBtn = document.getElementById('simStopBtn');
+			const saveBtn = document.getElementById('simSaveBtn');
+			const startBtn = document.getElementById('simStartBtn');
+			if (stopBtn) stopBtn.disabled = true;
+			if (saveBtn) saveBtn.disabled = false;
+			if (startBtn) startBtn.disabled = false;
+			if (document.getElementById('simStatus')) document.getElementById('simStatus').innerText = `stopped, ${sim_rawLog.length} samples`;
+			}
+
+			// CSV save — columns: time,accX,accY,accZ,rotA,rotB,rotC,speed_kmh
+			function saveSimCSV() {
+			if (sim_rawLog.length === 0) {
+				alert('No data to save');
+				return;
+			}
+			const rows = [];
+			rows.push('time,accX,accY,accZ,rotA,rotB,rotC,speed_kmh');
+			for (let i = 0; i < sim_rawLog.length; i++) {
+				const r = sim_rawLog[i];
+				// time as seconds with 3 decimals
+				rows.push(`${r.time_s.toFixed(3)},${r.accX.toFixed(4)},${r.accY.toFixed(4)},${r.accZ.toFixed(4)},${r.rotA.toFixed(4)},${r.rotB.toFixed(4)},${r.rotC.toFixed(4)},${r.speed_kmh.toFixed(4)}`);
+			}
+			const blob = new Blob([rows.join('\n')], { type: 'text/csv' });
+			const url = URL.createObjectURL(blob);
+			const a = document.createElement('a');
+			a.href = url;
+			a.download = 'simulation_sensor.csv';
+			a.click();
+			}
+			// ---------------- end Sim Sensor Module ----------------
+
+
+
+			init();
+
+			let ground; // ← ここで定義
+
+
+			// 交差点位置（例として「田」字の中心と十字路）
+			// 交差点の座標と、曲がれる方向(左、直進、右)を管理する
+			const intersections = [
+			{
+				position: new THREE.Vector3(0, 0, 0), // 田字の真ん中の交差点
+				turnOptions: ['left', 'straight', 'right']
+			},
+			{
+				position: new THREE.Vector3(-27, 0, 0),
+				turnOptions: ['straight'] // 例: 曲がれない、直進のみ
+			},
+			{
+				position: new THREE.Vector3(27, 0, 0),
+				turnOptions: ['straight']
+			},
+			{
+				position: new THREE.Vector3(0, 0, -27),
+				turnOptions: ['straight']
+			},
+			{
+				position: new THREE.Vector3(0, 0, 27),
+				turnOptions: ['straight']
+			}
+			];//追加したもの
+
+
+
+			async function init() {
+				scene = new THREE.Scene();
+				scene.background = new THREE.Color(0xbfd1e5);
+
+				camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 1000);
+				camera.position.set(0, 4, 10);
+
+				pointerControls = new PointerLockControls(camera, document.body);//追加したもの
+
+				const ambient = new THREE.HemisphereLight( 0x555555, 0xFFFFFF );
+
+				scene.add( ambient );
+
+				const light = new THREE.DirectionalLight( 0xffffff, 4 );
+
+				light.position.set( 0, 12.5, 12.5 );
+				light.castShadow = true;
+				light.shadow.radius = 3;
+				light.shadow.blurSamples = 8;
+				light.shadow.mapSize.width = 2048;
+				light.shadow.mapSize.height = 2048;
+
+				const size = 40;
+				light.shadow.camera.left = - size;
+				light.shadow.camera.bottom = - size;
+				light.shadow.camera.right = size;
+				light.shadow.camera.top = size;
+				light.shadow.camera.near = 1;
+				light.shadow.camera.far = 50;
+
+				scene.add( light );
+			
+				renderer = new THREE.WebGLRenderer( { antialias: true } );
+				renderer.setPixelRatio( window.devicePixelRatio );
+				renderer.setSize( window.innerWidth, window.innerHeight );
+				renderer.shadowMap.enabled = true;
+				document.body.appendChild( renderer.domElement );
+				renderer.setAnimationLoop( animate );
+
+				controls = new OrbitControls( camera, renderer.domElement );
+
+				document.body.addEventListener('click', () => {
+					if (isFirstPerson) {
+						pointerControls.lock(); // 一人称視点のときだけマウスロック
+					}
+				});//追加したもの
+
+
+				controls.target = new THREE.Vector3( 0, 2, 0 );
+				controls.update();
+
+
+				stats = new Stats();
+				document.body.appendChild(stats.dom);//追加したもの
+
+				// RapierPhysicsを初期化
+				physics = await RapierPhysics();
+				physics.addScene(scene);
+
+				 // ===  ground を作成 ===
+				const size1 = 200;
+				const segments = 200;
+
+				const geometry = new THREE.PlaneGeometry(size1, size1, segments, segments);
+				geometry.rotateX(-Math.PI / 2); // 平面を横にする
+
+				// 法線を再計算
+				geometry.computeVertexNormals();
+
+				const material = new THREE.MeshStandardMaterial({ color: 0xFFFFFF });
+				const ground = new THREE.Mesh(geometry, material);
+				ground.receiveShadow = true;
+
+				scene.add(ground);
+				//一旦コメントアウト　←外した
+
+				// 物理エンジン用コライダーを追加
+				//physics.addMesh(ground, 0); // ← ground はこの時点で定義済み！
+				// Rapier で静的な地面コライダーを作成
+				const groundColliderDesc = physics.RAPIER.ColliderDesc
+					.cuboid(size1 / 2, 0.1, size1 / 2) // 地面のサイズに合わせる
+					.setTranslation(0, 0, 0); // Y座標は必要に応じて変更（基本0でOK）
+
+				physics.world.createCollider(groundColliderDesc);
+				// 一旦コメントアウト　←外した
+
+
+				// ここから道路パーツの作成
+				// 直線道路
+				function createStraightRoad(length = 20, width = 6, pos = new THREE.Vector3(0, 0.05, 0), rotY = 0) {
+				const geometry = new THREE.BoxGeometry(width, 0.1, length);
+				const material = new THREE.MeshStandardMaterial({ color: 0x333333 });
+				const road = new THREE.Mesh(geometry, material);
+
+				road.position.copy(pos);
+				road.rotation.y = rotY;
+
+				physics.addMesh(road, 0);// 物理コライダー追加
+
+				return road;
+				}
+
+				// 道路パーツ呼び出し
+				// 直線道路を作って配置
+				const straight1 = createStraightRoad(60, 6, new THREE.Vector3(0, 0.05, 0));
+				scene.add(straight1);
+
+				// 直線道路を前に延長
+				const straight2 = createStraightRoad(60, 6, new THREE.Vector3(-27, 0.05, 0));
+				scene.add(straight2);
+
+				// 直線道路を作って配置
+				const straight3 = createStraightRoad(60, 6, new THREE.Vector3(27, 0.05, 0));
+				scene.add(straight3);
+
+				// 90度回転した直線を追加
+				const straight4 = createStraightRoad(60, 6, new THREE.Vector3(0, 0.05, -27), Math.PI / 2);
+				scene.add(straight4);
+
+				// 90度回転した直線を追加
+				const straight5 = createStraightRoad(60, 6, new THREE.Vector3(0, 0.05, 0), Math.PI / 2);
+				scene.add(straight5);
+
+				// 90度回転した直線を追加
+				const straight6 = createStraightRoad(60, 6, new THREE.Vector3(0, 0.05, 27), Math.PI / 2);
+				scene.add(straight6);
+
+
+				
+
+				//車を作る
+				createCar();
+
+				// テクスチャを貼りたい場合（お好み） ２００×２００の１平方メートルのマスです
+				new THREE.TextureLoader().load('textures/grid.png', function(texture) {
+				texture.wrapS = THREE.RepeatWrapping;
+				texture.wrapT = THREE.RepeatWrapping;
+				texture.repeat.set(200, 200);
+				ground.material.map = texture;
+				ground.material.needsUpdate = true;
+				});
+			
+				//await initPhysics(); //必要ないらしい
+
+				// Movement input
+				movement = {
+					forward: 0,
+					right: 0,
+					brake: 0,
+					reset: false,
+					accelerateForce: { value: 0, min: -500, max: 500, step: 5 }, //加速度0.5
+					brakeForce: { value: 0, min: 0, max: 10, step: 0.75 }
+				};
+
+				window.addEventListener( 'keydown', ( event ) => {
+
+					//console.log( event.key );
+					if ( event.key === 'w' || event.key === 'ArrowUp' ) movement.forward = - 1;
+					if ( event.key === 's' || event.key === 'ArrowDown' ) movement.forward = 1;
+					if ( event.key === 'a' || event.key === 'ArrowLeft' ) movement.right = 1;
+					if ( event.key === 'd' || event.key === 'ArrowRight' ) movement.right = - 1;
+					if ( event.key === 'r' ) movement.reset = true;
+					if ( event.key === ' ' ) movement.brake = 1;
+
+
+					if (event.key === 'c') {
+						isFirstPerson = !isFirstPerson;
+
+						if (isFirstPerson) {
+							console.log("一人称視点モード");
+						} else {
+							console.log("通常視点モード");
+						}
+					}//追加したもの
+
+					if (event.key === 't') { // Tキーで自動運転ON/OFF
+					autoDriving = !autoDriving;
+					console.log(`自動運転: ${autoDriving ? 'ON' : 'OFF'}`);
+					if (!autoDriving) {
+						movement.forward = 0;
+						movement.right = 0;
+					}
+					}//追加したもの
+
+
+				} );
+
+				window.addEventListener( 'keyup', ( event ) => {
+
+					if ( event.key === 'w' || event.key === 's' || event.key === 'ArrowUp' || event.key === 'ArrowDown' ) movement.forward = 0;
+					if ( event.key === 'a' || event.key === 'd' || event.key === 'ArrowLeft' || event.key === 'ArrowRight' ) movement.right = 0;
+					if ( event.key === 'r' ) movement.reset = false;
+					if ( event.key === ' ' ) movement.brake = 0;
+			
+				} );
+
+				window.addEventListener( 'resize', onWindowResize, false );
+
+
+				// イベントなど後続処理
+				onWindowResize();
+
+			}
+
+
+			function isNearIntersection(carPosition, threshold = 2.5) {
+			for (const intersection of intersections) {
+				const dist = carPosition.distanceTo(intersection.position);
+				if (dist < threshold) {
+				return intersection;
+				}
+			}
+			return null;
+			}//追加したもの
+
+
+
+			function createCar() {
+
+				// ====== MINI Clubman Cooper（実寸） ======
+				const carLength = 4.265;   // m
+				const carWidth  = 1.80;    // m
+				const carHeight = 1.47;    // m
+
+				// ====== 見た目の車体 ======
+				const bodyGeo = new THREE.BoxGeometry(carWidth, carHeight, carLength);
+				const bodyMat = new THREE.MeshStandardMaterial({ color: 0xff0000 });
+				const mesh = new THREE.Mesh(bodyGeo, bodyMat);
+				mesh.castShadow = true;
+				scene.add(mesh);
+				car = mesh;   // 自動運転が参照する
+
+				// ====== 物理ボディ ======
+				const rbDesc = physics.RAPIER.RigidBodyDesc.dynamic();
+				const rb = physics.world.createRigidBody(rbDesc);
+				mesh.userData.physics = { body: rb };
+				chassis = rb;
+
+				// ====== コライダー（重心オフセット） ======
+				const colDesc = physics.RAPIER.ColliderDesc
+					.cuboid(carWidth / 2, carHeight / 2, carLength / 2)
+					.setTranslation(0, -0.35, 0);   // ★タイヤに合わせて重心を下げる
+
+				physics.world.createCollider(colDesc, rb);
+
+				// ====== 初期位置 ======
+				chassis.setTranslation(
+					new physics.RAPIER.Vector3(startX, startY, startZ),
+					true
+				);
+
+				// ====== 重量（1450kg） ======
+				physics.addMesh(mesh, 1450, 0.8);
+
+				// ====== VehicleController ======
+				vehicleController = physics.world.createVehicleController(chassis);
+				wheels = [];
+
+				// ====== MINI の実車ホイール位置 ======
+				const wheelRadius = 0.315; // 205/55R16
+				const wheelWidth  = 0.40;
+
+				// MINI のホイール配置
+				const frontZ = -1.335;
+				const rearZ  =  1.335;
+				const sideX  =  0.7625;
+
+				// 車体の床は y= -carHeight/2 → -0.735
+				// タイヤ中心はサスペンションぶんだけ上にある
+				const wheelY = -0.735 + wheelRadius + 0.20;  // +0.20 はサスぶん
+
+				addWheel(0, { x: -sideX, y: wheelY, z: frontZ }, mesh);
+				addWheel(1, { x:  sideX, y: wheelY, z: frontZ }, mesh);
+				addWheel(2, { x: -sideX, y: wheelY, z: rearZ  }, mesh);
+				addWheel(3, { x:  sideX, y: wheelY, z: rearZ  }, mesh);
+
+				// 前輪ステアリング
+				vehicleController.setWheelSteering(0, Math.PI / 4);
+				vehicleController.setWheelSteering(1, Math.PI / 4);
+			}
+
+			function addWheel(index, pos, carMesh) {
+
+				const wheelRadius = 0.315;
+				const wheelWidth  = 0.40;
+				const suspensionRest = 0.25; // サスペンション長
+
+				// Rapier にホイール登録
+				vehicleController.addWheel(
+					pos,
+					{ x: 0, y: -1, z: 0 },   // 下向き
+					{ x: -1, y: 0, z: 0 },   // 回転軸
+					suspensionRest,
+					wheelRadius
+				);
+
+				// サスペンションと摩擦設定
+				vehicleController.setWheelSuspensionStiffness(index, 30000);
+				vehicleController.setWheelFrictionSlip(index, 1.2);
+
+				// 前輪ステアリング可
+				if (pos.z < 0) {
+					vehicleController.setWheelSteering(index, true);
+				}
+
+				// 見た目のホイール
+				const geo = new THREE.CylinderGeometry(wheelRadius, wheelRadius, wheelWidth, 16);
+				geo.rotateZ(Math.PI / 2);
+				const mat = new THREE.MeshStandardMaterial({ color: 0x000000 });
+				const wmesh = new THREE.Mesh(geo, mat);
+				wmesh.castShadow = true;
+
+				wmesh.position.set(pos.x, pos.y, pos.z);
+				wheels.push(wmesh);
+				carMesh.add(wmesh);
+			}
+
+
+			
+
+			function updateWheels() {
+
+				if ( vehicleController === undefined ) return;
+
+				const wheelSteeringQuat = new THREE.Quaternion();
+				const wheelRotationQuat = new THREE.Quaternion();
+				const up = new THREE.Vector3( 0, 1, 0 );
+
+				//const chassisPosition = chassis.translation();
+
+				wheels.forEach( ( wheel, index ) => {
+
+					const wheelAxleCs = vehicleController.wheelAxleCs( index );
+					const connection = vehicleController.wheelChassisConnectionPointCs( index ).y || 0;
+					const suspension = vehicleController.wheelSuspensionLength( index ) || 0;
+					const steering = vehicleController.wheelSteering( index ) || 0;
+					const rotationRad = vehicleController.wheelRotation( index ) || 0;
+
+					wheel.position.y = connection - suspension;
+
+					wheelSteeringQuat.setFromAxisAngle( up, steering );
+					wheelRotationQuat.setFromAxisAngle( wheelAxleCs, rotationRad );
+
+					wheel.quaternion.multiplyQuaternions( wheelSteeringQuat, wheelRotationQuat );
+			
+				} );
+
+			}
+
+
+			//追加したもの
+			let autoDriving = true; // 自動運転ON/OFFフラグ
+
+			let turningStartYaw = null; // 曲がり開始時のヨー角  追加したもの
+			let targetYaw = null;       // 目指すヨー角  追加したもの
+
+
+			// 右折用
+			const rightTurnStart = new THREE.Vector3(-1.5, 0, -25);
+			const rightTurnEnd = new THREE.Vector3(5, 0, -28.5);
+			// 左折用
+			const leftTurnStart = new THREE.Vector3(-1.5, 0, -23);
+			const leftTurnEnd = new THREE.Vector3(-5, 0, -25.5);
+
+
+			let currentTurn = null;
+			let currentTargetIntersection = null;
+			let targetSteer = 0; // -1 左, 0 直進, 1 右
+			let turning = false;
+			let turnStartTime = 0;
+			const turnDuration = 2000; // ミリ秒（曲がるのにかける時間）
+
+			function updateAutoDrive() {
+			if (!autoDriving || !car) return;
+
+			// 車の現在座標を取得（y軸は無視）
+			const carPos = new THREE.Vector3();
+			car.getWorldPosition(carPos);
+			carPos.y = 0;
+
+			// 交差点付近にいるか？
+			if (!turning) {
+
+				 // 上に直進中か確認
+				if (carPos.z < -20 && carPos.z > -30 && Math.abs(carPos.x - (-1.5)) < 3) {
+					// ここで左右決定
+					const rand = Math.random();
+					if (rand < 0.5) {
+						currentTurn = 'right';
+					} else {
+						currentTurn = 'left';
+					}
+				}
+			}
+
+				// ------------------------------
+				// 右折処理
+				// ------------------------------
+				if (currentTurn === 'right') {
+					const distToStart = carPos.distanceTo(rightTurnStart);
+					if (!turning && distToStart < 1.5) {
+						turning = true;
+						turnStartTime = performance.now();
+
+						 // ★ここに追加
+						const carQuat = new THREE.Quaternion();
+						car.getWorldQuaternion(carQuat);
+						const euler = new THREE.Euler().setFromQuaternion(carQuat, 'YXZ');
+						turningStartYaw = THREE.MathUtils.radToDeg(euler.y);
+
+						targetYaw = turningStartYaw - 90;
+						if (targetYaw < -180) targetYaw += 360;
+						if (targetYaw > 180) targetYaw -= 360;
+					}
+
+
+					if (turning) {
+					const carQuat = new THREE.Quaternion();
+					car.getWorldQuaternion(carQuat);
+					const euler = new THREE.Euler().setFromQuaternion(carQuat, 'YXZ');
+					let currentYaw = THREE.MathUtils.radToDeg(euler.y);
+
+					let diff = currentYaw - targetYaw;
+					if (diff > 180) diff -= 360;
+					if (diff < -180) diff += 360;
+
+					if (Math.abs(diff) < 5) {
+						turning = false;
+						currentTurn = null;
+						targetSteer = 0;
+					} else {
+						targetSteer = currentTurn === 'right' ? -1 : 1;
+					}
+					}
+
+				}
+
+				// ------------------------------
+				// 左折処理
+				// ------------------------------
+				if (currentTurn === 'left') {
+					const distToStart = carPos.distanceTo(leftTurnStart);
+					if (!turning && distToStart < 1.5) {
+						turning = true;
+						turnStartTime = performance.now();
+
+						// ★ここに追加
+						const carQuat = new THREE.Quaternion();
+						car.getWorldQuaternion(carQuat);
+						const euler = new THREE.Euler().setFromQuaternion(carQuat, 'YXZ');
+						turningStartYaw = THREE.MathUtils.radToDeg(euler.y);
+
+						targetYaw = turningStartYaw + 90;
+						if (targetYaw < -180) targetYaw += 360;
+						if (targetYaw > 180) targetYaw -= 360;
+					}
+
+					if (turning) {
+					const carQuat = new THREE.Quaternion();
+					car.getWorldQuaternion(carQuat);
+					const euler = new THREE.Euler().setFromQuaternion(carQuat, 'YXZ');
+					let currentYaw = THREE.MathUtils.radToDeg(euler.y);
+
+					let diff = currentYaw - targetYaw;
+					if (diff > 180) diff -= 360;
+					if (diff < -180) diff += 360;
+
+					if (Math.abs(diff) < 5) {
+						turning = false;
+						currentTurn = null;
+						targetSteer = 0;
+					} else {
+						targetSteer = currentTurn === 'right' ? -1 : 1;
+					}
+					}
+
+				}
+
+
+
+
+
+
+
+
+
+			//const intersection = isNearIntersection(carPos, 3.5); //3.5に拡大
+			// 	if (intersection) {
+			// 	// 曲がる方向をランダムに選択（左側通行ルールを守る）
+			// 	// 左側通行 → 左に曲がる優先度を持たせる
+			// 	const options = intersection.turnOptions;
+
+			// 	// 左側通行の例: 左優先で曲がる確率を上げる
+			// 	let choice;
+			// 	if (options.includes('left') && Math.random() < 0.8) { // 左80%
+			// 		choice = 'left';
+			// 	} else if (options.includes('straight') && Math.random() < 0.5) {  // 直進50%
+			// 		choice = 'straight';
+			// 	} else if (options.includes('right') && Math.random() < 0.8) {  // 右70%
+			// 		choice = 'right';
+			// 	} else {
+			// 		choice = 'straight';
+			// 	}
+
+			// 	currentTargetIntersection = intersection;
+
+			// 	switch (choice) {
+			// 		case 'left': targetSteer = 1; break;   // movement.right は -1 右、1 左なので逆転させる
+			// 		case 'straight': targetSteer = 0; break;
+			// 		case 'right': targetSteer = -1; break;
+			// 	}
+
+			// 	turning = (targetSteer !== 0);
+			// 	turnStartTime = performance.now();
+
+			// 	} else {
+			// 	targetSteer = 0; // 交差点外は直進
+			// 	}
+			// } else {
+			// 	// 曲がり途中なら、曲がり終わったらturningをfalseにする
+			// 	const elapsed = performance.now() - turnStartTime;
+			// 	if (elapsed > turnDuration) {
+			// 	turning = false;
+			// 	targetSteer = 0;
+			// 	currentTargetIntersection = null;
+			// 	}
+			// }
+
+			// 進行方向は常に前進
+			movement.forward = -1;
+			movement.right = targetSteer; // ここで左右に曲がる入力を送る
+			movement.brake = 0;
+			}
+			//	追加したもの
+
+
+
+
+			function updateCarControl() {
+
+				if ( movement.reset ) {
+
+					chassis.setTranslation( new physics.RAPIER.Vector3(startX, startY, startZ), true );
+					chassis.setRotation( new physics.RAPIER.Quaternion( 0, 0, 0, 1 ), true );
+					chassis.setLinvel( new physics.RAPIER.Vector3( 0, 0, 0 ), true );
+					chassis.setAngvel( new physics.RAPIER.Vector3( 0, 0, 0 ), true );
+
+					movement.accelerateForce.value = 0;
+					movement.brakeForce.value = 0;
+
+					return;
+
+				}
+
+				let accelerateForce = 0;
+
+				if ( movement.forward < 0 ) {
+
+					//if (movement.accelerateForce.value === 0) chassis.wakeUp();
+					accelerateForce = movement.accelerateForce.value - movement.accelerateForce.step;
+					if ( accelerateForce < movement.accelerateForce.min ) accelerateForce = movement.accelerateForce.min;
+			
+				} else if ( movement.forward > 0 ) {
+
+					//if (movement.accelerateForce.value === 0) chassis.wakeUp();
+					accelerateForce = movement.accelerateForce.value + movement.accelerateForce.step;
+			
+					if ( accelerateForce > movement.accelerateForce.max ) accelerateForce = movement.accelerateForce.max;
+			
+				} else {
+
+					if ( chassis.isSleeping() ) chassis.wakeUp();
+
+				}
+
+				movement.accelerateForce.value = accelerateForce;
+
+				//console.log(accelerateForce);
+
+				let brakeForce = 0;
+
+				if ( movement.brake > 0 ) {
+			
+					brakeForce = movement.brakeForce.value + movement.brakeForce.step;
+					if ( brakeForce > movement.brakeForce.max ) brakeForce = movement.brakeForce.max;
+
+				}
+
+				movement.brakeForce.value = brakeForce;
+
+				const engineForce = accelerateForce;
+
+				vehicleController.setWheelEngineForce( 0, engineForce );
+				vehicleController.setWheelEngineForce( 1, engineForce );
+
+				const currentSteering = vehicleController.wheelSteering( 0 );
+				const steerDirection = movement.right;
+				const steerAngle = Math.PI / 4;
+
+				const steering = THREE.MathUtils.lerp( currentSteering, steerAngle * steerDirection, 0.25 );
+
+				vehicleController.setWheelSteering( 0, steering );
+				vehicleController.setWheelSteering( 1, steering );
+
+				const wheelBrake = movement.brake * brakeForce;
+				vehicleController.setWheelBrake( 0, wheelBrake );
+				vehicleController.setWheelBrake( 1, wheelBrake );
+				vehicleController.setWheelBrake( 2, wheelBrake );
+				vehicleController.setWheelBrake( 3, wheelBrake );
+
+			}
+
+			function onWindowResize( ) {
+
+				camera.aspect = window.innerWidth / window.innerHeight;
+				camera.updateProjectionMatrix();
+
+				renderer.setSize( window.innerWidth, window.innerHeight );
+
+			}
+
+
+			function animate() {
+
+					if (vehicleController) {
+						updateAutoDrive();
+						updateCarControl();
+						vehicleController.updateVehicle(1 / 60);
+						updateWheels();
+					}
+
+					sampleSimSensor();
+
+					if (car) {
+						const carWorldPos = new THREE.Vector3();
+						const carWorldQuat = new THREE.Quaternion();
+						car.getWorldPosition(carWorldPos);
+						car.getWorldQuaternion(carWorldQuat);
+
+						if (isFirstPerson) {
+							// 運転席位置を計算
+							const offset = driverCameraOffset.clone().applyQuaternion(carWorldQuat);
+							const cameraPos = carWorldPos.clone().add(offset);
+							camera.position.copy(cameraPos);
+
+							// 前方方向に target を置く
+							const front = new THREE.Vector3(0, 0, -1).applyQuaternion(carWorldQuat);
+							controls.target.copy(cameraPos.clone().add(front));
+						} else {
+							// 通常視点モード
+							controls.target.copy(car.position);
+						}
+
+						controls.update();
+					}
+
+					if (physicsHelper) physicsHelper.update();
+
+					renderer.render(scene, camera);
+
+					// デバッグ表示
+					if (chassis) {
+						const linVel = chassis.linvel();
+						const angVel = chassis.angvel();
+						const rotation = chassis.rotation();
+
+						const speed = Math.sqrt(linVel.x ** 2 + linVel.y ** 2 + linVel.z ** 2);
+    					const speedKmh = speed * 3.6;
+
+						const rotEuler = new THREE.Euler().setFromQuaternion(
+							new THREE.Quaternion(rotation.x, rotation.y, rotation.z, rotation.w),
+							'YXZ'
+						);
+						const pitch = rotEuler.x * (180 / Math.PI);
+						const roll = rotEuler.z * (180 / Math.PI);
+
+						const chassisTranslation = chassis.translation();
+						const currentHeight = chassisTranslation.y;
+
+						if (prevHeight !== null) {
+							heightDelta = currentHeight - prevHeight;
+						}
+						prevHeight = currentHeight;//追加したもの
+
+						// const debugElement = document.getElementById('debug');
+						// debugElement.innerHTML =
+						// 	`<b>車の状態：</b><br>
+        				// 	時速: ${speedKmh.toFixed(1)} km/h<br>
+						// 	回転: (${angVel.x.toFixed(2)}, ${angVel.y.toFixed(2)}, ${angVel.z.toFixed(2)})<br>
+						// 	上下揺れ: (${heightDelta.toFixed(3)})<br>
+						// 	位置: (${chassisTranslation.x.toFixed(2)}, ${chassisTranslation.y.toFixed(2)}, ${chassisTranslation.z.toFixed(2)})`;
+					}
+							// ピッチ: ${pitch.toFixed(2)}°<br>
+							// ロール: ${roll.toFixed(2)}°<br>
+
+					if (stats) stats.update();  //変更したもの
+
+				}
+
+
+		</script>
+	</body>
+</html>
